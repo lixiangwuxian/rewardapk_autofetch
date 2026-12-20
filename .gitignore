@@ -1,0 +1,10 @@
+apkeep
+apkeep.exe
+raw_out/
+dist/
+*.apk
+*.xapk
+*.sha256
+release_notes.md
+__pycache__/
+*.pyc

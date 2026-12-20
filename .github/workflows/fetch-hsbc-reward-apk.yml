@@ -1,0 +1,175 @@
+name: Fetch HSBC HK Reward+ APK
+
+on:
+  schedule:
+    # 每天北京时间 10:00（UTC 02:00）自动检查一次 Google Play 版本
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '即使当前版本 Release 已存在也强制重新拉取并覆盖'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fetch-hsbc-reward-apk
+  cancel-in-progress: false
+
+env:
+  PKG: hk.com.hsbc.hsbchkrewards
+  APKEEP_VERSION: '1.1.0'
+  # 汇丰官方签名证书 SHA-256 指纹（强制校验，防篡改）
+  EXPECTED_CERT_SHA256: '1F:3C:64:81:45:3D:FC:5F:41:ED:FE:E2:01:DD:CE:47:6A:A0:AA:60:5F:6D:8E:32:59:C2:52:F4:6A:0A:09:2F'
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check live version on Google Play HK
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          PLAY_VER=$(python3 scripts/fetch_apk.py play-version --package "$PKG" --gl hk || true)
+          echo "Google Play HK reported version: '${PLAY_VER}'"
+          echo "play_version=${PLAY_VER}" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$PLAY_VER" ]; then
+            TAG="v${PLAY_VER}"
+            if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              echo "Release ${TAG} already exists."
+              if [ "$FORCE" != "true" ]; then
+                echo "Already up to date; skipping Aurora dispenser & download."
+                echo "should_download=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
+
+          echo "should_download=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download apkeep binary
+        if: steps.check.outputs.should_download == 'true'
+        run: |
+          curl -fSL -o apkeep \
+            "https://github.com/EFForg/apkeep/releases/download/${APKEEP_VERSION}/apkeep-x86_64-unknown-linux-gnu"
+          chmod +x apkeep
+
+      - name: Download APK from Google Play
+        if: steps.check.outputs.should_download == 'true'
+        env:
+          GOOGLE_EMAIL: ${{ secrets.GOOGLE_EMAIL }}
+          GOOGLE_AAS_TOKEN: ${{ secrets.GOOGLE_AAS_TOKEN }}
+        run: |
+          python3 scripts/fetch_apk.py download \
+            --apkeep ./apkeep \
+            --package "$PKG" \
+            --out-dir ./raw_out \
+            --locale zh_HK \
+            --timezone Asia/Hong_Kong \
+            --max-attempts 6 \
+            --retry-delay 5
+
+      - name: Verify APK signature and extract metadata
+        if: steps.check.outputs.should_download == 'true'
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+          PLAY_VER: ${{ steps.check.outputs.play_version }}
+        run: |
+          APK_RAW=$(find ./raw_out -maxdepth 1 -type f \( -name '*.apk' -o -name '*.xapk' \) | head -n 1)
+          if [ -z "$APK_RAW" ]; then
+            echo "::error::Downloaded APK not found in ./raw_out"
+            exit 1
+          fi
+
+          META_JSON=$(python3 scripts/fetch_apk.py verify \
+            --apk "$APK_RAW" \
+            --expected-package "$PKG" \
+            --expected-cert-sha256 "$EXPECTED_CERT_SHA256")
+          echo "$META_JSON"
+
+          VERSION=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("version_name") or "")' "$META_JSON")
+          VERSION_CODE=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("version_code") or "")' "$META_JSON")
+          FILE_SHA256=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("file_sha256") or "")' "$META_JSON")
+          ABIS=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(", ".join(d.get("abis") or []))' "$META_JSON")
+
+          if [ -z "$VERSION" ]; then
+            VERSION="${PLAY_VER:-$(date -u +%Y%m%d)}"
+          fi
+
+          TAG="v${VERSION}"
+          EXT="${APK_RAW##*.}"
+          mkdir -p ./dist
+          FINAL_FILE="./dist/${PKG}-v${VERSION}.${EXT}"
+          cp "$APK_RAW" "$FINAL_FILE"
+          (cd ./dist && sha256sum "$(basename "$FINAL_FILE")" > "$(basename "$FINAL_FILE").sha256")
+
+          EXISTS="false"
+          SHOULD_PUBLISH="true"
+          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            EXISTS="true"
+            if [ "$FORCE" != "true" ]; then
+              echo "Release ${TAG} already exists after manifest inspection; skipping publish."
+              SHOULD_PUBLISH="false"
+            fi
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "file_sha256=${FILE_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "abis=${ABIS}" >> "$GITHUB_OUTPUT"
+          echo "final_file=${FINAL_FILE}" >> "$GITHUB_OUTPUT"
+          echo "sha256_file=${FINAL_FILE}.sha256" >> "$GITHUB_OUTPUT"
+          echo "exists=${EXISTS}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Actions Artifact
+        if: steps.check.outputs.should_download == 'true' && steps.verify.outputs.should_publish == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hsbc-hk-reward-v${{ steps.verify.outputs.version }}
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.should_download == 'true' && steps.verify.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.verify.outputs.tag }}"
+          VERSION="${{ steps.verify.outputs.version }}"
+          VERSION_CODE="${{ steps.verify.outputs.version_code }}"
+          FILE_SHA256="${{ steps.verify.outputs.file_sha256 }}"
+          ABIS="${{ steps.verify.outputs.abis }}"
+          FINAL_FILE="${{ steps.verify.outputs.final_file }}"
+          SHA256_FILE="${{ steps.verify.outputs.sha256_file }}"
+
+          cat <<EOF > release_notes.md
+          - **App**: HSBC HK Reward+ (\`${PKG}\`)
+          - **Version**: \`${VERSION}\` (versionCode: \`${VERSION_CODE:-unknown}\`)
+          - **Source**: Google Play Official (via \`apkeep\`)
+          - **ABIs**: \`${ABIS}\`
+          - **File SHA-256**: \`${FILE_SHA256}\`
+          - **Signing Cert SHA-256**: \`${EXPECTED_CERT_SHA256}\` (verified by \`jarsigner\` + \`apksigner\`)
+          EOF
+
+          if [ "${{ steps.verify.outputs.exists }}" = "true" ]; then
+            gh release upload "$TAG" "$FINAL_FILE" "$SHA256_FILE" --clobber -R "${GITHUB_REPOSITORY}"
+            gh release edit "$TAG" --notes-file release_notes.md -R "${GITHUB_REPOSITORY}"
+          else
+            gh release create "$TAG" "$FINAL_FILE" "$SHA256_FILE" \
+              --title "HSBC HK Reward+ v${VERSION}" \
+              --notes-file release_notes.md \
+              -R "${GITHUB_REPOSITORY}"
+          fi
