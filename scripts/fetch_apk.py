@@ -354,14 +354,97 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def parse_version_tuple(v: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in v.split("."))
+
+
+def cmd_apkpure_version(args: argparse.Namespace) -> int:
+    apkeep_bin = str(Path(args.apkeep).resolve())
+    res = subprocess.run(
+        [apkeep_bin, "-a", args.package, "-d", "apk-pure", "-l", "."],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if res.returncode != 0:
+        print(
+            f"apkeep -l failed (exit={res.returncode}):\n{res.stdout}\n{res.stderr}",
+            file=sys.stderr,
+        )
+        return 1
+    versions: list[str] = []
+    for line in res.stdout.splitlines():
+        s = line.strip()
+        if s.startswith("|"):
+            for token in s.lstrip("|").split(","):
+                v = token.strip()
+                if re.fullmatch(r"\d+(?:\.\d+)*", v):
+                    versions.append(v)
+    if not versions:
+        print(
+            f"No versions parsed from apkeep output:\n{res.stdout}\n{res.stderr}",
+            file=sys.stderr,
+        )
+        return 1
+    print(max(versions, key=parse_version_tuple))
+    return 0
+
+
+def cmd_download_apkpure(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    apkeep_bin = str(Path(args.apkeep).resolve())
+    app_spec = f"{args.package}@{args.version}" if args.version else args.package
+
+    for attempt in range(1, args.max_attempts + 1):
+        print(f"Attempt {attempt}/{args.max_attempts}: downloading {app_spec} from APKPure...")
+        cmd = [
+            apkeep_bin,
+            "-a",
+            app_spec,
+            "-d",
+            "apk-pure",
+            "-o",
+            "acknowledge_dangers=true",
+            str(out_dir),
+        ]
+        res = subprocess.run(cmd, check=False)
+        apk = find_downloaded_apk(out_dir)
+        if res.returncode == 0 and apk is not None:
+            print(
+                f"Downloaded successfully on attempt {attempt}: "
+                f"{apk.name} ({apk.stat().st_size} bytes)"
+            )
+            return 0
+        print(
+            f"Attempt {attempt}: APKPure download failed or produced no APK (exit={res.returncode}).",
+            file=sys.stderr,
+        )
+        if attempt < args.max_attempts:
+            time.sleep(args.retry_delay)
+
+    print(
+        f"Failed to download {app_spec} from APKPure after {args.max_attempts} attempts.",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="HSBC HK Reward+ Google Play APK fetcher")
+    parser = argparse.ArgumentParser(description="HSBC HK Reward+ APK fetcher")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ver = sub.add_parser("play-version", help="Check live version string on Google Play HK")
     p_ver.add_argument("--package", required=True)
     p_ver.add_argument("--gl", default="hk")
     p_ver.set_defaults(func=cmd_play_version)
+
+    p_ap_ver = sub.add_parser("apkpure-version", help="Resolve latest version available on APKPure")
+    p_ap_ver.add_argument("--apkeep", required=True)
+    p_ap_ver.add_argument("--package", required=True)
+    p_ap_ver.set_defaults(func=cmd_apkpure_version)
 
     p_dl = sub.add_parser("download", help="Download APK directly from Google Play via apkeep")
     p_dl.add_argument("--apkeep", required=True)
@@ -373,6 +456,15 @@ def main() -> int:
     p_dl.add_argument("--max-attempts", type=int, default=6)
     p_dl.add_argument("--retry-delay", type=int, default=5)
     p_dl.set_defaults(func=cmd_download)
+
+    p_dl_ap = sub.add_parser("download-apkpure", help="Download APK from APKPure via apkeep")
+    p_dl_ap.add_argument("--apkeep", required=True)
+    p_dl_ap.add_argument("--package", required=True)
+    p_dl_ap.add_argument("--version", default="")
+    p_dl_ap.add_argument("--out-dir", required=True)
+    p_dl_ap.add_argument("--max-attempts", type=int, default=3)
+    p_dl_ap.add_argument("--retry-delay", type=int, default=5)
+    p_dl_ap.set_defaults(func=cmd_download_apkpure)
 
     p_verify = sub.add_parser("verify", help="Verify APK signature, cert fingerprint, and metadata")
     p_verify.add_argument("--apk", required=True)
